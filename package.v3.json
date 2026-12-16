@@ -1,0 +1,15 @@
+{
+  "DbPruner": {
+    "name": "資料庫瘦身清理",
+    "description": "定時與手動安全清理 MoviePilot SQLite 肥大日誌表（subscribeactivity／outboxmessage 等），並執行 WAL 檢查點、VACUUM 壓縮與 ANALYZE 最佳化。",
+    "labels": "系統,工具",
+    "version": "1.0.0",
+    "icon": "https://raw.githubusercontent.com/fAfaqewfqaf/MoviePilot-DbPruner/main/icons/dbpruner.svg",
+    "author": "fAfaqewfqaf",
+    "level": 1,
+    "v3": true,
+    "history": {
+      "v1.0.0": "初始版本：支援分批安全清理高成長日誌表與一般稽核表、可選歷史表、試跑預覽（Dry-Run）、WAL 檢查點與 VACUUM 空間回收。"
+    }
+  }
+}
