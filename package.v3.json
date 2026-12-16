@@ -3,12 +3,13 @@
     "name": "資料庫瘦身清理",
     "description": "定時與手動安全清理 MoviePilot SQLite 肥大日誌表（subscribeactivity／outboxmessage 等），並執行 WAL 檢查點、VACUUM 壓縮與 ANALYZE 最佳化。",
     "labels": "系統,工具",
-    "version": "1.0.1",
+    "version": "1.0.2",
     "icon": "https://raw.githubusercontent.com/fAfaqewfqaf/MoviePilot-DbPruner/main/icons/dbpruner.png",
     "author": "fAfaqewfqaf",
     "level": 1,
     "v3": true,
     "history": {
+      "v1.0.2": "新增 Fail-Safe 保護機制：啟動或執行清理階段偵測到資料庫結構異常（排除暫時鎖定）時，自動回滾交易、關閉插件、顯示狀態頁錯誤警報並發送通知。",
       "v1.0.1": "改用 PNG 格式插件圖示，相容 MoviePilot v3 圖片代理安全策略。",
       "v1.0.0": "初始版本：支援分批安全清理高成長日誌表與一般稽核表、可選歷史表、試跑預覽（Dry-Run）、WAL 檢查點與 VACUUM 空間回收。"
     }

@@ -10,6 +10,7 @@ from apscheduler.triggers.cron import CronTrigger
 import pytz
 
 from app.plugins import _PluginBase
+from app.schemas.types import NotificationType
 from app.sdk.config import settings
 from app.sdk.logging import logger
 
@@ -18,6 +19,7 @@ CHUNK_SIZE = 5000
 
 _RUN_LOCK = threading.Lock()
 _HISTORY_LOCK = threading.Lock()
+_FAILSAFE_LOCK = threading.Lock()
 
 # Ordered table prune definitions:
 # (category, table_name, display_label, required_columns, where_sql, cutoff_format)
@@ -190,7 +192,7 @@ class DbPruner(_PluginBase):
     # 插件圖標
     plugin_icon = "https://raw.githubusercontent.com/fAfaqewfqaf/MoviePilot-DbPruner/main/icons/dbpruner.png"
     # 插件版本
-    plugin_version = "1.0.1"
+    plugin_version = "1.0.2"
     # 插件作者
     plugin_author = "fAfaqewfqaf"
     # 作者主頁
@@ -217,6 +219,37 @@ class DbPruner(_PluginBase):
 
     _scheduler: Optional[BackgroundScheduler] = None
     _stop_event: Optional[threading.Event] = None
+    _failsafe_tripped: bool = False
+
+    def _trigger_failsafe(self, reason: str) -> None:
+        with _FAILSAFE_LOCK:
+            if self._failsafe_tripped:
+                return
+            self._failsafe_tripped = True
+
+        logger.error(f"[資料庫瘦身清理] {reason}，啟動 Fail-Safe 自動關閉插件。")
+        self.stop_service()
+        self._enabled = False
+        self._onlyonce = False
+        try:
+            self.update_config(self._current_config())
+        except Exception as err:
+            logger.error(f"[資料庫瘦身清理] Fail-Safe 持久化開關狀態失敗：{err}")
+
+        now_str = datetime.now(tz=pytz.timezone(settings.TZ)).strftime("%Y-%m-%d %H:%M:%S")
+        self.save_data("last_error", f"{now_str}｜{reason}")
+        try:
+            self.post_message(
+                mtype=NotificationType.Plugin,
+                title=f"⚠️ {self.plugin_name} 已觸發 Fail-Safe 自動停用",
+                text=(
+                    f"原因：{reason}\n時間：{now_str}\n\n"
+                    "已自動關閉插件並停止排程，以保護 MoviePilot 資料庫與本體正常運作。"
+                    "請檢查資料庫或版本相容性後再手動重新啟用。"
+                ),
+            )
+        except Exception as err:
+            logger.warning(f"[資料庫瘦身清理] Fail-Safe 通知推播失敗：{err}")
 
     def init_plugin(self, config: Optional[dict] = None) -> None:
         self.stop_service()
@@ -236,6 +269,26 @@ class DbPruner(_PluginBase):
             self._prune_site_userdata = bool(config.get("prune_site_userdata", False))
             self._history_days = _clamp_int(config.get("history_days"), 180, 7, 3650)
             self._enable_vacuum = bool(config.get("enable_vacuum", True))
+
+        if self._enabled:
+            self._failsafe_tripped = False
+            db_path = _resolve_db_path()
+            if not os.path.exists(db_path):
+                self._trigger_failsafe(f"找不到資料庫檔案：{db_path}")
+                return
+            probe_conn: Optional[sqlite3.Connection] = None
+            try:
+                probe_conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)
+                probe_conn.execute("SELECT name FROM sqlite_master LIMIT 1").fetchone()
+            except (sqlite3.DatabaseError, sqlite3.OperationalError, OSError) as err:
+                msg = str(err).lower()
+                if "locked" not in msg and "busy" not in msg:
+                    self._trigger_failsafe(f"資料庫啟動檢查失敗：{err}")
+                    return
+            finally:
+                if probe_conn is not None:
+                    probe_conn.close()
+            self.save_data("last_error", "")
 
         if self._onlyonce:
             self._onlyonce = False
@@ -316,6 +369,8 @@ class DbPruner(_PluginBase):
         table_details: List[str] = []
         vacuum_ran = False
 
+        conn: Optional[sqlite3.Connection] = None
+        compact_conn: Optional[sqlite3.Connection] = None
         try:
             logger.info(f"[資料庫瘦身清理] 開始執行（觸發：{trigger_label}，模式：{mode_label}，清理前體積：{before_mb} MB）...")
 
@@ -368,7 +423,12 @@ class DbPruner(_PluginBase):
                     if deleted_for_table > 0:
                         table_details.append(f"{table}: {deleted_for_table}")
             finally:
-                conn.close()
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                    conn = None
 
             if not dry_run and not self._stopped(stop_event):
                 compact_conn = sqlite3.connect(db_path, timeout=60.0, isolation_level=None)
@@ -384,7 +444,12 @@ class DbPruner(_PluginBase):
                     elif total_deleted > 0:
                         compact_conn.execute("ANALYZE")
                 finally:
-                    compact_conn.close()
+                    if compact_conn is not None:
+                        try:
+                            compact_conn.close()
+                        except Exception:
+                            pass
+                        compact_conn = None
 
             after_mb = _db_total_mb(db_path)
             elapsed = round(time.monotonic() - started, 1)
@@ -405,6 +470,22 @@ class DbPruner(_PluginBase):
                 f"體積 {before_mb} MB -> {after_mb} MB"
                 f"{'（已執行 VACUUM）' if vacuum_ran else ''}，耗時 {elapsed} 秒。"
             )
+        except (sqlite3.DatabaseError, sqlite3.OperationalError, AttributeError, TypeError) as e:
+            if conn is not None:
+                try:
+                    if conn.in_transaction:
+                        conn.rollback()
+                except Exception:
+                    pass
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+            msg = str(e).lower()
+            if "locked" in msg or "busy" in msg:
+                logger.warning(f"[資料庫瘦身清理] 資料庫暫時忙碌或鎖定，略過本次清理：{e}")
+            else:
+                self._trigger_failsafe(f"資料庫執行異常：{e}")
         except Exception as e:
             logger.error(f"[資料庫瘦身清理] 執行失敗：{e}")
         finally:
@@ -684,6 +765,7 @@ class DbPruner(_PluginBase):
         db_path = _resolve_db_path()
         main_mb, wal_mb, free_mb, top_tables = _read_db_overview(db_path)
         top_str = " ｜ ".join(f"{name}: {cnt:,}" for name, cnt in top_tables) if top_tables else "無資料"
+        last_error = str(self.get_data("last_error") or "")
 
         history = self.get_data("history") or []
         if not isinstance(history, list):
@@ -717,18 +799,33 @@ class DbPruner(_PluginBase):
             for item in history
         ]
 
-        content: List[dict] = [
-            {"component": "VAlert", "props": {"type": alert_type, "variant": "tonal", "text": status_text}},
-            {
-                "component": "VAlert",
-                "props": {
-                    "type": "info",
-                    "variant": "text",
-                    "class": "mt-2",
-                    "text": f"目前筆數前 5 大資料表：{top_str}",
+        content: List[dict] = []
+        if last_error:
+            content.append(
+                {
+                    "component": "VAlert",
+                    "props": {
+                        "type": "error",
+                        "variant": "tonal",
+                        "class": "mb-2",
+                        "text": f"Fail-Safe 已觸發並自動關閉插件：{last_error}",
+                    },
+                }
+            )
+        content.extend(
+            [
+                {"component": "VAlert", "props": {"type": alert_type, "variant": "tonal", "text": status_text}},
+                {
+                    "component": "VAlert",
+                    "props": {
+                        "type": "info",
+                        "variant": "text",
+                        "class": "mt-2",
+                        "text": f"目前筆數前 5 大資料表：{top_str}",
+                    },
                 },
-            },
-        ]
+            ]
+        )
         if rows:
             content.append(
                 {
