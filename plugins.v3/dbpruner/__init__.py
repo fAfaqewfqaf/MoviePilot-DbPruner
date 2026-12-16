@@ -188,9 +188,9 @@ class DbPruner(_PluginBase):
     # 插件描述
     plugin_desc = "定時與手動安全清理 MoviePilot SQLite 肥大日誌表（subscribeactivity／outboxmessage 等），並執行 WAL 檢查點、VACUUM 壓縮與 ANALYZE 最佳化。"
     # 插件圖標
-    plugin_icon = "https://raw.githubusercontent.com/fAfaqewfqaf/MoviePilot-DbPruner/main/icons/dbpruner.svg"
+    plugin_icon = "https://raw.githubusercontent.com/fAfaqewfqaf/MoviePilot-DbPruner/main/icons/dbpruner.png"
     # 插件版本
-    plugin_version = "1.0.0"
+    plugin_version = "1.0.1"
     # 插件作者
     plugin_author = "fAfaqewfqaf"
     # 作者主頁
